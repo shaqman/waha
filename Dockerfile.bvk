@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+ARG WAHA_BASE=devlikeapro/waha@sha256:292034dc935fcc63882ebd960d328c35e8776a5610305979290e43c530591134
+FROM ${WAHA_BASE} AS build
+
+# Carry the direct-LID sender fix from whatsapp-web.js b25cced0 onto the
+# packaged release library so Chromium and Puppeteer stay on the same baseline.
+RUN <<'PATCH_WEBJS'
+node <<'NODE'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = '/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js';
+const original = `        let from = chat.id.isLid() ? lidUser : meUser;
+        let participant;
+
+        if (typeof chat.id?.isGroup === 'function' && chat.id.isGroup()) {
+            from =
+                chat.groupMetadata && chat.groupMetadata.isLidAddressingMode
+                    ? lidUser
+                    : meUser;`;
+const replacement = `        let from = meUser || lidUser;
+        let participant;
+
+        if (typeof chat.id?.isGroup === 'function' && chat.id.isGroup()) {
+            if (chat.groupMetadata?.isLidAddressingMode) from = lidUser;`;
+const source = fs.readFileSync(path, 'utf8');
+assert.equal(source.split(original).length, 2, 'Expected exactly one upstream sender selection');
+const selectSender = vm.runInNewContext(
+    `(chat, lidUser, meUser) => {\n${replacement}\n} return from; }`,
+);
+assert.equal(selectSender({id: {isGroup: () => false}}, 'lid', 'phone'), 'phone');
+assert.equal(selectSender({id: {isGroup: () => true}, groupMetadata: {isLidAddressingMode: true}}, 'lid', 'phone'), 'lid');
+assert.equal(selectSender({id: {isGroup: () => true}}, 'lid', 'phone'), 'phone');
+assert.equal(selectSender({id: {isGroup: () => false}}, 'lid', undefined), 'lid');
+fs.writeFileSync(path, source.replace(original, replacement));
+NODE
+PATCH_WEBJS
+
+WORKDIR /git
+COPY . .
+RUN ln -s /app/node_modules node_modules \
+    && ./node_modules/.bin/jest --selectProjects unit --runInBand --runTestsByPath src/core/engines/webjs/message-options.test.ts \
+    && ./node_modules/.bin/nest build
+
+FROM ${WAHA_BASE}
+ARG WAHA_SOURCE_REVISION
+LABEL org.opencontainers.image.version="2026.11.1" \
+      org.opencontainers.image.revision="${WAHA_SOURCE_REVISION}" \
+      org.opencontainers.image.source="https://github.com/shaqman/waha"
+COPY --from=build /git/dist/ /app/dist/
+COPY --from=build /app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js /app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js
